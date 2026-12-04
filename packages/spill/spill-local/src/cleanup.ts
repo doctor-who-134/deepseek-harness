@@ -191,9 +191,9 @@ export interface SweepOptions {
  *
  * @param path The absolute file path to remove.
  * @param warn Sink for a non-ENOENT failure message.
- * @returns Resolves once the removal was attempted (never rejects).
+ * @returns Whether the file is gone after the call: removed, or already raced away.
  */
-async function unlinkIdempotent(path: string, warn: WarnFn): Promise<void> {
+async function unlinkIdempotent(path: string, warn: WarnFn): Promise<boolean> {
   try {
     await unlink(path)
   } catch (error: unknown) {
@@ -201,10 +201,12 @@ async function unlinkIdempotent(path: string, warn: WarnFn): Promise<void> {
        regular file that passed lstat) then fails to unlink: either it raced away
        (ENOENT) or a permission/IO fault struck between the stat and the unlink.
        Neither is deterministically reproducible in-process. */
-    if (isErrno(error, 'ENOENT')) return
+    if (isErrno(error, 'ENOENT')) return true
     warnSafely(warn, `spill-local: failed to delete ${path}: ${String(error)}`)
+    return false
     /* v8 ignore stop */
   }
+  return true
 }
 
 /**
@@ -254,8 +256,9 @@ async function sweepSessionDir(dir: string, cutoffMs: number, warn: WarnFn): Pro
     // (never followed) so the sweep cannot be redirected or delete a link.
     if (!stats.isFile()) continue
     if (stats.mtimeMs >= cutoffMs) continue
-    await unlinkIdempotent(path, warn)
-    remaining--
+    // A file the unlink failed to remove still holds its entry: keep it in the
+    // count so the directory is only reported empty when nothing remains.
+    if (await unlinkIdempotent(path, warn)) remaining--
   }
   return remaining === 0
 }

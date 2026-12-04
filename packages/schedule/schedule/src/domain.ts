@@ -705,7 +705,12 @@ function latestDueOccurrence(
 ): number {
   // Offsets are less than 24 hours; a date-line rollback can make the current local date earlier than a due date.
   let date = localDate(acceptedAt, 'UTC').add({ days: 1 })
+  // Floor the backward scan at the committed target's local date: every earlier
+  // date can only yield `Math.max(candidate, savedTarget) === savedTarget`, and
+  // bounding the loop keeps it finite even when tzdata resolves nothing.
+  const floorDate = localDate(savedTarget, timeZone)
   for (;; date = date.subtract({ days: 1 })) {
+    if (Temporal.PlainDate.compare(date, floorDate) < 0) return savedTarget
     if (!matches(date)) continue
     const candidate = resolveLocalInstant(date.toPlainDateTime(time), timeZone)
     if (candidate === undefined || candidate > acceptedAt) continue

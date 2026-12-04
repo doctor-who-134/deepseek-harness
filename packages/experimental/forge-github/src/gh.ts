@@ -42,6 +42,25 @@ export class GhOutputLimitError extends Error {
 }
 
 /**
+ * Terminate a detached child and everything it spawned.
+ *
+ * `gh` can sit behind `sh` (a wrapper script or a Git alias): killing only the
+ * leader leaves descendants holding the inherited pipes open, so the call stays
+ * pending long past its deadline. The runner therefore leads its own process
+ * group and the whole group is signalled here.
+ * @param pid - process-group leader, when the child started.
+ */
+function killProcessGroup(pid: number | undefined): void {
+  if (pid === undefined) return
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    // The group is already gone, or the child never became a group leader.
+    try { process.kill(pid, 'SIGKILL') } catch { /* Already exited. */ }
+  }
+}
+
+/**
  * Build a runner for `gh` on the host. The child inherits the scrubbed parent
  * environment, so variables whose names contain KEY, PASSWORD, SECRET, or
  * TOKEN never reach it and `gh` authenticates from its own credential store.
@@ -51,18 +70,34 @@ export class GhOutputLimitError extends Error {
  */
 export function ghRunner(config: GhConfig): GhRunner {
   return async (args, signal, input) => {
-    const result = await execa(config.ghCommand, args, {
+    // The child leads its own process group so a deadline can end the whole
+    // tree; the timeout is therefore enforced here rather than by `execa`,
+    // whose own deadline kills the leader only.
+    const subprocess = execa(config.ghCommand, args, {
       env: { ...scrubbedParentEnv(), GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_PAGER: '', NO_COLOR: '1', CLICOLOR: '0' },
       extendEnv: false,
       ...input === undefined ? { stdin: 'ignore' as const } : { input },
       reject: false,
-      timeout: config.timeoutMs,
       cancelSignal: signal,
       maxBuffer: config.maxOutputBytes,
+      detached: true,
     })
+    // Held in an object: a single assignment inside the deadline callback would
+    // otherwise stay narrowed to `false` for the checks below.
+    const deadlineState = { timedOut: false }
+    const deadline = setTimeout(() => {
+      deadlineState.timedOut = true
+      killProcessGroup(subprocess.pid)
+    }, config.timeoutMs)
+    let result
+    try {
+      result = await subprocess
+    } finally {
+      clearTimeout(deadline)
+    }
     const command = ['gh', ...args.slice(0, 1)].join(' ')
     if (result.isCanceled) throw signal.reason
-    if (result.timedOut) throw new GhTimeoutError(`${command} timed out after ${config.timeoutMs}ms`)
+    if (deadlineState.timedOut) throw new GhTimeoutError(`${command} timed out after ${config.timeoutMs}ms`)
     if (result.isMaxBuffer) throw new GhOutputLimitError(`${command} output exceeds maxOutputBytes`)
     // A result without an exit code failed before the process ran; execa then always sets shortMessage.
     if (result.exitCode === undefined) throw new GhUnavailableError(`gh could not start: ${String(result.shortMessage)}`)

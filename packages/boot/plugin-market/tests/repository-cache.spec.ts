@@ -38,7 +38,9 @@ afterEach(async () => {
   await Promise.all(caches.splice(0).map(repositories => repositories.settled()))
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
-  rmSync(root, { recursive: true, force: true })
+  // A rejected fetch can leave a detached cleanup still unlinking the staging
+  // clone, so the recursive removal retries instead of failing on ENOTEMPTY.
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
 })
 
 function git(cwd: string, ...args: string[]): string {

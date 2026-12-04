@@ -11,7 +11,7 @@
 
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
@@ -33,6 +33,29 @@ import type { SweepRoot } from '@deepseek-ai/dsh-spill-local'
 import { gatherSweepRoots } from '../src/cleanup.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
+
+// Pass-through fs/promises mock: only the path registered in `unlinkFailure`
+// fails with a non-ENOENT error, and every `rmdir` is recorded so a test can
+// prove the sweep never even attempted a prune.
+const unlinkFailure = vi.hoisted(() => ({ path: undefined as string | undefined }))
+const rmdirCalls = vi.hoisted(() => [] as string[])
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    unlink: async (path: Parameters<typeof actual.unlink>[0]) => {
+      if (typeof path === 'string' && path === unlinkFailure.path) {
+        throw Object.assign(new Error('simulated unlink failure'), { code: 'EACCES' })
+      }
+      return actual.unlink(path)
+    },
+    rmdir: async (path: Parameters<typeof actual.rmdir>[0], options?: Parameters<typeof actual.rmdir>[1]) => {
+      if (typeof path === 'string') rmdirCalls.push(path)
+      return actual.rmdir(path, options)
+    },
+  }
+})
 
 let root: string
 
@@ -263,6 +286,28 @@ describe('startup cleanup sweep', () => {
     await runSweep([active(root)])
     expect(existsSync(old)).toBe(false)
     expect(existsSync(fresh)).toBe(true)
+  })
+
+  it('does not report a session dir empty when an unlink fails', async () => {
+    const dir = sessionDir(root, 'sess-1')
+    mkdirSync(dir, { recursive: true })
+    const old = join(dir, 'old.txt'); writeAged(old, 'x', 40)
+    const warn = vi.fn()
+    // The sweep canonicalizes roots (macOS /var → /private/var), so key the
+    // failure on the canonical spelling the cleanup code itself passes.
+    unlinkFailure.path = realpathSync(old)
+    rmdirCalls.length = 0
+    try {
+      await sweepSpillRoots({ roots: [active(root)], cutoffMs: Date.now(), warn })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('failed to delete'))
+      expect(existsSync(old)).toBe(true)
+      expect(existsSync(dir)).toBe(true)
+      // The sweep's own "still holds entries" report must drive the prune step;
+      // the dir is never even offered to rmdir (not kept by an ENOTEMPTY race).
+      expect(rmdirCalls).not.toContain(realpathSync(dir))
+    } finally {
+      unlinkFailure.path = undefined
+    }
   })
 
   it('keeps a file exactly at the boundary (only strictly-older expires)', async () => {

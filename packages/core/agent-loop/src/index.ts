@@ -355,13 +355,10 @@ export class AgentLoop extends Service implements AgentFactory {
       }
       ctx.effect(() => {
         const fiber = ctx.inject(['sessionPersistence'], (childCtx: Context) => {
-          void this.resumeWith(ctx, childCtx.sessionPersistence, {
-            resumeSessionId,
-            agentOptions: options,
-            setup: (_agentCtx, agent) => { this.applyConfiguredRoute(agent, options) },
-          }).catch((error: unknown) => {
-            this.reportConfiguredStartupFailure(id, 'resume', resumeSessionId, error)
-          })
+          // Mirror the exact-id restore path: wait for a draining same-id
+          // lifecycle first, so an overlapping reload does not race the prior
+          // agent's still-held write claim into a permanent startup failure.
+          void this.resumeConfiguredAfterDrain(ctx, childCtx.sessionPersistence, resumeSessionId, options, id)
         })
         return fiber.dispose
       }, `agentLoop.resume(${id})`)
@@ -429,11 +426,38 @@ export class AgentLoop extends Service implements AgentFactory {
     await this.create(sessionId, agentOptions, meta)
   }
 
+  /** Resume a configured agent once any draining same-id lifecycle has finished. */
+  private async resumeConfiguredAfterDrain(
+    ownerCtx: Context,
+    persistence: SessionPersistence,
+    resumeSessionId: SessionId,
+    agentOptions: AgentOptions,
+    configId: string,
+  ): Promise<void> {
+    await this.waitForDrainingConfiguredIdentity(ownerCtx, resumeSessionId)
+    if (!this.ownership.isActive()) return
+    await this.resumeWith(ownerCtx, persistence, {
+      resumeSessionId,
+      agentOptions,
+      setup: (_agentCtx, agent) => { this.applyConfiguredRoute(agent, agentOptions) },
+    }).catch((error: unknown) => {
+      this.reportConfiguredStartupFailure(configId, 'resume', resumeSessionId, error)
+    })
+  }
+
   /** Wait for a draining same-id lifecycle to finish registry teardown. */
   private async waitForDrainingConfiguredIdentity(ownerCtx: Context, sessionId: SessionId): Promise<void> {
     // Only an id still occupying a registry needs waiting for; a live healthy
     // occupant is a collision the create/resume below will surface itself.
-    if (ownerCtx.agents.get(sessionId) === undefined && ownerCtx.sessions.get(sessionId) === undefined) return
+    const occupant = ownerCtx.agents.get(sessionId)
+    if (occupant !== undefined) {
+      // Serving fibers (ACTIVE and the mounting PENDING/LOADING) never vacate on
+      // their own — waiting on one would pin startup forever and silently skip
+      // the configured agent. Only teardown states drain to a vacated registry.
+      if (!INACTIVE_STATES.has(occupant.ctx.fiber.state)) return
+    } else if (ownerCtx.sessions.get(sessionId) === undefined) {
+      return
+    }
 
     const released = Promise.withResolvers<void>()
     const checkReleased = (): void => {
@@ -443,12 +467,18 @@ export class AgentLoop extends Service implements AgentFactory {
     }
     const disposeAgentListener = ownerCtx.on('agent/disposed', () => { checkReleased() })
     const disposeSessionListener = ownerCtx.on('session/disposed', checkReleased)
+    // A healthy occupant that mounts while we wait is not a drain target
+    // either: fall through so create/resume surfaces the collision.
+    const disposeCreatedListener = ownerCtx.on('agent/created', ({ agent }) => {
+      if (agent.id === sessionId && !INACTIVE_STATES.has(agent.ctx.fiber.state)) released.resolve()
+    })
     try {
       checkReleased()
       await this.ownership.waitWhileActive(released.promise)
     } finally {
       disposeAgentListener()
       disposeSessionListener()
+      disposeCreatedListener()
     }
   }
 

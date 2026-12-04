@@ -84,7 +84,17 @@ export function varReferences(value: string): string[] {
 export function packageFiles(accepts: (name: string) => boolean, root: string = PACKAGES_DIR): string[] {
   const found: string[] = []
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch (error: unknown) {
+      // Another spec's fixture directory can disappear between this directory's
+      // entry and its descent: the scan counts sources that exist, not paths
+      // that a sibling test removed mid-walk.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    for (const entry of entries) {
       const path = join(dir, entry.name)
       if (entry.isDirectory()) {
         // Dot directories hold VCS metadata and the temporary roots each spec

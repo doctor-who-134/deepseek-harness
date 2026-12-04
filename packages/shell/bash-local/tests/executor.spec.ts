@@ -454,6 +454,44 @@ describe('LocalBashExecutor.start (background process handles)', () => {
     expect(proc.readOutput().delta).toBe(`[stderr]\n${first.text}`)
     expect(proc.readOutput().delta).toBe('')
   })
+
+  it('serves a provider-failure note in full after the observer consumed real stderr', async () => {
+    const { ctx, bash } = await setup()
+    // A provider that streams some real stderr first and rejects afterwards —
+    // the Windows runner's failInfrastructure after target output.
+    let stderrRead = false
+    const realStderr: SubprocessOutputReader = {
+      readFrom: fromByte => (stderrRead
+        ? { text: '', nextOffset: fromByte, lossy: false }
+        : (stderrRead = true, { text: 'early diagnostic\n', nextOffset: 17, lossy: false })),
+    }
+    const providerError = new Error('runner infrastructure failed')
+    const deferred = Promise.withResolvers<SubprocessOutcome>()
+    vi.spyOn(ctx.subprocess, 'spawn').mockReturnValue({
+      control: undefined,
+      stdin: undefined,
+      stdout: undefined,
+      stderr: undefined,
+      collected: { stdout: realStderr, stderr: realStderr },
+      done: deferred.promise,
+      terminate: vi.fn(),
+      waitForExit: async () => true,
+    } satisfies SubprocessHandle)
+
+    const proc = (await start(bash, bash.resolve({ command: 'true' })))
+    // The observer's cursor advances on the real stream before the rejection.
+    const early = proc.observed.stderr.readFrom(0)
+    expect(early.text).toBe('early diagnostic\n')
+    deferred.reject(providerError)
+    await expect(proc.done).resolves.toBeUndefined()
+    expect(proc.status).toBe('killed')
+    // The note is the whole stream for this reader: served in full exactly
+    // once, from the cursor the reader already holds, never moving it back.
+    const note = proc.observed.stderr.readFrom(early.nextOffset)
+    expect(note.text).toBe('subprocess failed before reporting an outcome: Error: runner infrastructure failed')
+    expect(note.nextOffset).toBe(Math.max(early.nextOffset, Buffer.byteLength(note.text, 'utf8')))
+    expect(proc.observed.stderr.readFrom(note.nextOffset)).toEqual({ text: '', nextOffset: note.nextOffset, lossy: false })
+  })
 })
 
 describe('process lifecycle ownership (the subprocess service, not the executor)', () => {

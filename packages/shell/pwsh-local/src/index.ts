@@ -332,11 +332,19 @@ export class PwshLocalExecutor extends ShellExecutor {
       providerFailureReported = true
       return providerFailure.note
     }
+    let providerNoteServed = false
     const observedStderr: SubprocessOutputReader = {
       readFrom: (fromByte) => {
         if (providerFailure === undefined) return collected.stderr.readFrom(fromByte)
+        // The note is the whole stderr stream: serve it in full exactly once,
+        // independent of how far the caller's cursor had advanced on the real
+        // stream before the provider rejected (a runner infrastructure failure
+        // after target output must not swallow the note's head), and never
+        // move the caller's cursor backwards.
+        if (providerNoteServed) return { text: '', nextOffset: fromByte, lossy: false }
+        providerNoteServed = true
         const note = Buffer.from(providerFailure.note, 'utf8')
-        return { text: note.subarray(Math.min(fromByte, note.length)).toString('utf8'), nextOffset: note.length, lossy: false }
+        return { text: note.toString('utf8'), nextOffset: Math.max(fromByte, note.length), lossy: false }
       },
     }
 

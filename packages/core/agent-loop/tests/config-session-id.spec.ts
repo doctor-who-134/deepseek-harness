@@ -242,6 +242,62 @@ describe('config-driven session id', () => {
     await ctx.fiber.dispose()
   })
 
+  it('waits for a draining same-id lifecycle before a config-driven resume', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cfg-resume-drain-'))
+    dirs.push(root)
+
+    // Run 1: persist a completed turn on a known session id.
+    const ctx1 = await makeCoreContext()
+    await ctx1.plugin(JsonlSessionPersistence, { root })
+    await ctx1.plugin(AgentLoop, { agents: [] })
+    ctx1.llm.registerAdapter(['mock'], new MockAdapter([textResponse('first')]))
+    const sessionId = brandString<SessionId>('sticky-resume-drain')
+    const h1 = await ctx1.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
+    h1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'persist before replacement' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx1, h1.agent)
+    await h1.dispose()
+    await ctx1.fiber.dispose()
+
+    // Run 2: a config-driven resume holds the session; gate its cleanup so the
+    // replacement must wait for the prior lifecycle's still-held write claim.
+    const ctx = await makeCoreContext()
+    await ctx.plugin(JsonlSessionPersistence, { root })
+    const config = { agents: [{ id: 'main', provider: 'mock', model: 'mock', resumeSessionId: sessionId }] }
+    const firstLoop = await ctx.plugin(AgentLoop, config)
+    await expect.poll(() => ctx.agents.get(sessionId)).toBeDefined()
+    const first = ctx.agents.get(sessionId) as Agent
+
+    const cleanupGate = Promise.withResolvers<undefined>()
+    const cleanupStarted = Promise.withResolvers<undefined>()
+    first.ctx.effect(() => async () => {
+      cleanupStarted.resolve(undefined)
+      await cleanupGate.promise
+    })
+    const firstDisposal = firstLoop.dispose()
+    await cleanupStarted.promise
+    expect(first.status).toBe('idle')
+
+    // The config-driven resume branch mirrors the exact-id restore path: it
+    // waits for the drain instead of racing the claim into a permanent
+    // startup failure, so the replacement comes up after the gate releases.
+    const failures: unknown[] = []
+    ctx.on('agent-loop/config-start-failed', ({ error }) => { failures.push(error) })
+    const secondLoop = await ctx.plugin(AgentLoop, config)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(ctx.agents.get(sessionId)).toBe(first)
+
+    cleanupGate.resolve(undefined)
+    await firstDisposal
+    await expect.poll(() => ctx.agents.get(sessionId), { timeout: 5_000 }).toBeDefined()
+    const resumed = ctx.agents.get(sessionId) as Agent
+    expect(resumed).not.toBe(first)
+    expect(JSON.stringify(resumed.session.deriveMessages())).toContain('persist before replacement')
+    expect(failures).toEqual([])
+
+    await secondLoop.dispose()
+    await ctx.fiber.dispose()
+  })
+
   it('contains a configured fresh-create failure without persistence', async () => {
     const ctx = await makeCoreContext()
     const failures: unknown[] = []

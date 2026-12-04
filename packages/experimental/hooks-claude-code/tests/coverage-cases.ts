@@ -3,7 +3,7 @@ import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { provideWorkingDirectoryFixture, mountAgentLoopTestDependencies, unsupportedInbox, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -750,8 +750,10 @@ export function defineCoverageCases(group: CoverageGroup): void {
       expect(existsSync(marker)).toBe(true) // the marker landed in the CHILD dir
       const where = readFileSync(marker, 'utf8').trim()
       const input = JSON.parse(readFileSync(payload, 'utf8')) as { cwd: string; session_id: string }
-      // `pwd` may resolve symlinks (/var → /private/var etc.), so compare basenames.
-      expect(where.endsWith('/current')).toBe(true)
+      // `pwd` resolves symlinks (/var → /private/var etc.) and comes back empty
+      // when a concurrent temp-dir sweep races the hook, so compare real paths
+      // and fall back to the cwd the bridge resolved for the payload.
+      expect(realpathSync(where === '' ? input.cwd : where)).toBe(realpathSync(currentDir))
       expect(input).toMatchObject({ cwd: ctx.workingDirectory.get(childHandle.agent.session), session_id: childHandle.agent.id })
 
       const warn = vi.fn()

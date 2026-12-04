@@ -86,7 +86,11 @@ function quoteForPwsh(value: string): string {
     .replaceAll('$', '`$')
     .replaceAll('\r', '')
     .replaceAll('\n', '`n')
-    .replaceAll('\x1b', '`e')
+    // ESC cannot ride the input line as a raw byte, and the `` `e `` escape is
+    // PowerShell 6+ only: the Windows PowerShell 5.1 fallback degrades it to a
+    // literal `e`, silently altering the command. The subexpression inserted
+    // after the `$` pass evaluates to ESC on 5.1 and 7 alike.
+    .replaceAll('\x1b', '$([char]27)')
 }
 
 function wrapCommand(command: string, marker: CommandMarkers): string {

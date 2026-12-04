@@ -392,7 +392,7 @@ describe('foreground commands as jobs', () => {
     expect(result.isError).toBe(false)
     if (result.isError) throw new Error('expected a foreground result')
     expect(result.value).toMatchObject({ kind: 'foreground', exitCode: null, signal: null, timedOut: true, aborted: false, timeoutMs: 250 })
-    expect(text(result)).toBe('(no output)\n[timed out after 250ms]\n[exit code: null]')
+    expect(text(result)).toBe('(no output)\n[timed out after 250ms]\n[no exit status]')
     expect(ctx.jobs.list()).toEqual([])
   })
 

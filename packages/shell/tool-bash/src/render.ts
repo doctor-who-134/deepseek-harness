@@ -56,6 +56,11 @@ export function renderResult(
   if (result.stopped !== undefined) markers.push(`[stopped: ${result.stopped}]`)
   if (result.signal !== null) {
     markers.push(`[killed by signal: ${result.signal}]`)
+  } else if (result.exitCode === null) {
+    // An interruption before the process started (a confinement preparation
+    // timeout) has no exit to report; the timed-out marker above already
+    // explains it, so this only avoids a malformed `[exit code: null]`.
+    markers.push('[no exit status]')
   } else if (result.exitCode !== 0) {
     markers.push(`[exit code: ${result.exitCode}]`)
   }

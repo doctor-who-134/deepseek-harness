@@ -829,7 +829,7 @@ describe('sandbox escalation through ctx.approval', () => {
     const result = await call(ctx, 'pwsh', { command: 'true', description: 'confined preparation', timeoutMs: 100 })
     if (result.isError) throw new Error('expected a foreground result')
     expect(result.value).toMatchObject({ kind: 'foreground', timedOut: true, exitCode: null, sandbox: { mode: 'read-only', denied: false } })
-    expect(text(result)).toBe('(no output)\n[timed out after 100ms]\n[exit code: null]')
+    expect(text(result)).toBe('(no output)\n[timed out after 100ms]\n[no exit status]')
     expect(ctx.jobs.list()).toEqual([])
   })
 
